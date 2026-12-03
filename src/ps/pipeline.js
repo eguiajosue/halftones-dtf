@@ -197,6 +197,7 @@ async function applyPrep(s) {
     }
     // Original desactiva la máscara; reactivarla antes del acabado.
     state.maskStale = true;
+    state.applyInvalidated = true;
     await bp([
       { _obj: "select", _target: [layerById(L.art)], makeVisible: false },
       { _obj: "set", _target: [layerById(L.art)], to: { _obj: "layer", userMaskEnabled: true } },

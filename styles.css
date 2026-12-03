@@ -142,7 +142,7 @@ kbd { font-family: var(--mono); font-size: 10px; border: 1px solid var(--line); 
 #btnApply { flex: 1.6 1 0; }
 
 /* ---------- Bloqueado ---------- */
-.locked { opacity: 0.4; }
+.locked { opacity: 0.4; pointer-events: none; }
 
 /* ---------- Ancho muy estrecho ---------- */
 @media (max-width: 260px) {

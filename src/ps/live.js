@@ -16,6 +16,7 @@ function collectIds(container, ids) {
 }
 
 function validateState() {
+  if (state.applyInvalidated) throw new Error("APPLY_INVALIDATED");
   const doc = app.activeDocument;
   if (!doc || doc.id !== state.workDocId) throw new Error("WRONG_DOC");
   const ids = collectIds(doc, new Set());

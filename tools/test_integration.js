@@ -30,6 +30,42 @@ async function run(load, assert) {
   await test("Factores y límites de 64 MP",async()=>{for(const [w,h,f] of [[1000,1000,4],[2000,2000,4],[2500,2500,3],[3500,3500,2],[4500,5400,1],[8000,8000,1],[6614,11811,1]])assert(screen.supersamplingFactor(w,h)===f,"factor "+w)});
   await test("Conversión y cierre normal",async()=>{await screen.nativeScreenMask({lpi:30,angle:33,htType:"ROUND"},async()=>prepared++);assert(closed===1&&host.activeDocument===work&&prepared===1&&resize[0][0]===2000,"cleanup normal")});
   await test("Error conserva máscara anterior y cierra temporal",async()=>{failConvert=true;try{await screen.nativeScreenMask({lpi:30,angle:33,htType:"ROUND"},async()=>prepared++);throw Error("expected failure")}catch(e){assert(e.message==="conversion","original failure")}assert(closed===2&&host.activeDocument===work&&prepared===1,"cleanup failure")});
+  await test("Aplicar reutiliza máscara vigente y activa ART desde Original",async()=>{
+    let refreshed=0, descriptors=[], validated=0;
+    const state={workDocId:42,layers:{art:1,shirt:2,mapGroup:3},previewMode:"original",maskStale:false};
+    const art={id:1}, shirt={id:2,delete:async()=>{}}, map={id:3,delete:async()=>{}};
+    const out={id:44,layers:[art]};
+    const work={id:42,title:"test - Prep",layers:[art,shirt,map],duplicate:async()=>out,closeWithoutSaving:async()=>{}};
+    const app={documents:[work],activeDocument:work};
+    const pipeline=load("src/ps/pipeline.js",{
+      "photoshop":{app,constants:{}}, "../state":{state,resetState:()=>{},HT_TYPES:[]},
+      "../util":{dimPx:v=>v}, "./bp":{bp:async(d)=>descriptors.push(...(Array.isArray(d)?d:[d])),modal:async(n,f)=>f({reportProgress:()=>{},isCancelled:false}),px:v=>v,layerById,channel,findLayer:(d,id)=>d.layers.find(x=>x.id===id),baseName:v=>v},
+      "./layers":{}, "./mask":{refreshMask:async()=>{refreshed++;state.maskStale=false}},
+      "./preview":{}, "./live":{validateState:()=>validated++}
+    });
+    await pipeline.applyPrep({cleanup:"none",defringe:false});
+    assert(refreshed===0&&validated===1&&state.applyInvalidated,"valid mask reused");
+    assert(descriptors.some(d=>d._obj==="set"&&d.to?.userMaskEnabled===true),"mask re-enabled");
+    state.maskStale=true; state.applyInvalidated=false; app.activeDocument=work;
+    await pipeline.applyPrep({cleanup:"none",defringe:false});
+    assert(refreshed===1,"stale mask computed only once");
+  });
+  await test("Eventos ignoran el documento temporal durante modal",async()=>{
+    let listener,locks=0,unlocks=0;
+    const state={phase:"ACTIVE",workDocId:42,hostBusy:1};
+    const app={documents:[{id:42},{id:43}],activeDocument:{id:43}};
+    const events=load("src/ps/events.js",{"photoshop":{app,action:{addNotificationListener:(e,fn)=>listener=fn}},"../state":{state},"../util":{debounce:fn=>fn}});
+    events.init({onLock:()=>locks++,onUnlock:()=>unlocks++,onWorkClosed:()=>{throw Error("closed")},onIdleChange:()=>{}});
+    listener("select"); assert(locks===0,"temporary must not lock UI");
+    state.hostBusy=0; app.activeDocument={id:42}; listener("select"); assert(unlocks===1,"restore work");
+    app.activeDocument={id:43}; listener("select"); assert(locks===1,"actual external switch locks");
+  });
+  await test("Modal libera hostBusy aunque falle el historial",async()=>{
+    const state={hostBusy:0};
+    const bp=load("src/ps/bp.js",{"photoshop":{app:{activeDocument:{id:42}},action:{},core:{executeAsModal:async f=>f({hostControl:{suspendHistory:async()=>{throw Error("history")}}})}},"../state":{state}});
+    try{await bp.modal("test",async()=>{throw Error("unexpected")},{history:true});throw Error("expected failure")}catch(e){assert(e.message==="history","original error")}
+    assert(state.hostBusy===0,"modal released");
+  });
   return cases;
 }
 function load(file, mocks) {

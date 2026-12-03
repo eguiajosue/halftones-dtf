@@ -46,6 +46,7 @@ const status = text => message(text, "error");
 async function fail(e) {
   const m = e && e.message ? e.message : String(e);
   if (m === "WRONG_DOC") return lock("Vuelve al documento de trabajo o pulsa Cancelar.");
+  if (m === "APPLY_INVALIDATED") return message("El acabado anterior se interrumpió. Cancela y prepara otra vez el original.", "warn");
   if (m === "MISSING_LAYERS") return message("Las capas de trabajo ya no existen (¿deshiciste algo?). Pulsa Cancelar.", "warn");
   if (m === "CANCELLED") return message("Operación cancelada.", "warn", 3000);
   message(m, "error");
@@ -79,8 +80,8 @@ function unlock() {
   if (!uiLocked) return;
   uiLocked = false;
   setHidden($("lockBanner"), true);
-  setClass($("step2"), "locked", false);
-  setDisabled($("btnApply"), false);
+  setClass($("step2"), "locked", applying || cancelling);
+  setDisabled($("btnApply"), applying || cancelling);
 }
 
 function resetToIdle() {
@@ -136,9 +137,10 @@ let pumping = false;
 let syncFailed = false;
 let applying = false;
 let cancelling = false;
+let finalizing = false;
 
 function touch(...kinds) {
-  if (state.phase !== "ACTIVE" || uiLocked || cancelling) return;
+  if (state.phase !== "ACTIVE" || uiLocked || cancelling || finalizing) return;
   if (syncFailed) live.ALL_KINDS.forEach(k => dirty.add(k));
   kinds.forEach(k => dirty.add(k));
   pump();
@@ -349,6 +351,7 @@ async function onApply() {
     if (syncFailed || uiLocked || state.phase !== "ACTIVE") {
       throw new Error("No se aplicó: hay ajustes pendientes o fallidos. Reintenta o cancela.");
     }
+    finalizing = true;
     await pipeline.applyPrep(JSON.parse(JSON.stringify(S)));
     resetToIdle();
     message("Listo: se creó el documento «- Prepped».", "ok", 4000);
@@ -356,6 +359,7 @@ async function onApply() {
     await fail(e);
   } finally {
     applying = false;
+    finalizing = false;
     setClass($("step2"), "locked", uiLocked);
     setDisabled($("btnApply"), uiLocked);
     setDisabled($("btnCancel"), false);
@@ -368,6 +372,7 @@ async function onCancel() {
   cancelNumbers();
   cancelShadow();
   dirty.clear();
+  setClass($("step2"), "locked", true);
   setDisabled($("btnApply"), true);
   setDisabled($("btnCancel"), true);
   try {
@@ -377,7 +382,8 @@ async function onCancel() {
   finally {
     resetToIdle();
     cancelling = false;
-    setDisabled($("btnApply"), false);
+    setClass($("step2"), "locked", uiLocked);
+    setDisabled($("btnApply"), uiLocked);
     setDisabled($("btnCancel"), false);
   }
 }

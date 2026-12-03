@@ -67,6 +67,7 @@ const status = text => message(text, "error");
 async function fail(e) {
   const m = e && e.message ? e.message : String(e);
   if (m === "WRONG_DOC") return lock("Vuelve al documento de trabajo o pulsa Cancelar.");
+  if (m === "APPLY_INVALIDATED") return message("El acabado anterior se interrumpió. Cancela y prepara otra vez el original.", "warn");
   if (m === "MISSING_LAYERS") return message("Las capas de trabajo ya no existen (¿deshiciste algo?). Pulsa Cancelar.", "warn");
   if (m === "CANCELLED") return message("Operación cancelada.", "warn", 3000);
   message(m, "error");
@@ -100,8 +101,8 @@ function unlock() {
   if (!uiLocked) return;
   uiLocked = false;
   setHidden($("lockBanner"), true);
-  setClass($("step2"), "locked", false);
-  setDisabled($("btnApply"), false);
+  setClass($("step2"), "locked", applying || cancelling);
+  setDisabled($("btnApply"), applying || cancelling);
 }
 
 function resetToIdle() {
@@ -157,9 +158,10 @@ let pumping = false;
 let syncFailed = false;
 let applying = false;
 let cancelling = false;
+let finalizing = false;
 
 function touch(...kinds) {
-  if (state.phase !== "ACTIVE" || uiLocked || cancelling) return;
+  if (state.phase !== "ACTIVE" || uiLocked || cancelling || finalizing) return;
   if (syncFailed) live.ALL_KINDS.forEach(k => dirty.add(k));
   kinds.forEach(k => dirty.add(k));
   pump();
@@ -370,6 +372,7 @@ async function onApply() {
     if (syncFailed || uiLocked || state.phase !== "ACTIVE") {
       throw new Error("No se aplicó: hay ajustes pendientes o fallidos. Reintenta o cancela.");
     }
+    finalizing = true;
     await pipeline.applyPrep(JSON.parse(JSON.stringify(S)));
     resetToIdle();
     message("Listo: se creó el documento «- Prepped».", "ok", 4000);
@@ -377,6 +380,7 @@ async function onApply() {
     await fail(e);
   } finally {
     applying = false;
+    finalizing = false;
     setClass($("step2"), "locked", uiLocked);
     setDisabled($("btnApply"), uiLocked);
     setDisabled($("btnCancel"), false);
@@ -389,6 +393,7 @@ async function onCancel() {
   cancelNumbers();
   cancelShadow();
   dirty.clear();
+  setClass($("step2"), "locked", true);
   setDisabled($("btnApply"), true);
   setDisabled($("btnCancel"), true);
   try {
@@ -398,7 +403,8 @@ async function onCancel() {
   finally {
     resetToIdle();
     cancelling = false;
-    setDisabled($("btnApply"), false);
+    setClass($("step2"), "locked", uiLocked);
+    setDisabled($("btnApply"), uiLocked);
     setDisabled($("btnCancel"), false);
   }
 }
@@ -623,6 +629,7 @@ module.exports = { list, load, save, remove };
 };
 defs["src/ps/bp.js"] = function (module, exports, require) {
 const { action, core, app } = require("photoshop");
+const { state } = require("../state");
 
 const px  = v => ({ _unit: "pixelsUnit",  _value: v });
 const pct = v => ({ _unit: "percentUnit", _value: v });
@@ -654,14 +661,17 @@ async function bp(descs) {
 // Wrapper modal. history:true suspende el historial del documento activo (una sola entrada).
 async function modal(name, fn, { history = false } = {}) {
   return core.executeAsModal(async (ctx) => {
+    state.hostBusy++;
     let hid = null;
-    if (history && app.activeDocument) {
-      hid = await ctx.hostControl.suspendHistory({ documentID: app.activeDocument.id, name });
-    }
     try {
+      if (history && app.activeDocument) {
+        hid = await ctx.hostControl.suspendHistory({ documentID: app.activeDocument.id, name });
+      }
       return await fn(ctx);
     } finally {
-      if (hid !== null) await ctx.hostControl.resumeHistory(hid);
+      try {
+        if (hid !== null) await ctx.hostControl.resumeHistory(hid);
+      } finally { state.hostBusy--; }
     }
   }, { commandName: name, interactive: false });
 }
@@ -707,7 +717,8 @@ function init(handlers) {
   // Cada ajuste en vivo dispara select/historyStateChanged varias veces: se agrupan en una sola comprobación.
   const check = debounce((event) => {
     try {
-      if (state.phase === "RUNNING") return;
+      // La trama nativa activa un temporal dentro del modal. No bloquear la UI por ello.
+      if (state.phase === "RUNNING" || state.hostBusy) return;
       if (state.phase === "ACTIVE") {
         const stillOpen = app.documents.some(d => d.id === state.workDocId);
         if (!stillOpen) return handlers.onWorkClosed();
@@ -916,6 +927,7 @@ function collectIds(container, ids) {
 }
 
 function validateState() {
+  if (state.applyInvalidated) throw new Error("APPLY_INVALIDATED");
   const doc = app.activeDocument;
   if (!doc || doc.id !== state.workDocId) throw new Error("WRONG_DOC");
   const ids = collectIds(doc, new Set());
@@ -1234,6 +1246,7 @@ async function applyPrep(s) {
     }
     // Original desactiva la máscara; reactivarla antes del acabado.
     state.maskStale = true;
+    state.applyInvalidated = true;
     await bp([
       { _obj: "select", _target: [layerById(L.art)], makeVisible: false },
       { _obj: "set", _target: [layerById(L.art)], to: { _obj: "layer", userMaskEnabled: true } },
@@ -1424,6 +1437,8 @@ const state = {
   settings: JSON.parse(JSON.stringify(DEFAULTS)),
   previewMode: "shirt",
   shadowOn: false,
+  hostBusy: 0,           // Operaciones modales internas, no cambios de documento del usuario
+  applyInvalidated: false, // Un acabado interrumpido exige preparar de nuevo
   setPatternOk: null,     // null = sin probar; true/false = si cambiar el motivo "en sitio" funciona (se conserva entre documentos)
   maskStale: true         // Solo se limpia tras generar la máscara completa
 };
@@ -1435,6 +1450,7 @@ function resetState() {
   state.layers = {};
   state.previewMode = "shirt";
   state.shadowOn = false;
+  state.applyInvalidated = false;
   state.maskStale = true;
 }
 

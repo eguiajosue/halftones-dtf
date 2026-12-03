@@ -18,6 +18,8 @@ const state = {
   settings: JSON.parse(JSON.stringify(DEFAULTS)),
   previewMode: "shirt",
   shadowOn: false,
+  hostBusy: 0,           // Operaciones modales internas, no cambios de documento del usuario
+  applyInvalidated: false, // Un acabado interrumpido exige preparar de nuevo
   setPatternOk: null,     // null = sin probar; true/false = si cambiar el motivo "en sitio" funciona (se conserva entre documentos)
   maskStale: true         // Solo se limpia tras generar la máscara completa
 };
@@ -29,6 +31,7 @@ function resetState() {
   state.layers = {};
   state.previewMode = "shirt";
   state.shadowOn = false;
+  state.applyInvalidated = false;
   state.maskStale = true;
 }
 
