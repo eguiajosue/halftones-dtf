@@ -84,6 +84,8 @@ function unlock() {
 }
 
 function resetToIdle() {
+  dirty.clear();
+  syncFailed = false;
   resetState();
   unlock();
   showStep();
@@ -131,9 +133,13 @@ function targetSize() {
 // Cada control marca qué cambió; un único bucle aplica el último estado sin perder tipos de cambio.
 const dirty = new Set();
 let pumping = false;
+let syncFailed = false;
+let applying = false;
+let cancelling = false;
 
 function touch(...kinds) {
-  if (state.phase !== "ACTIVE" || uiLocked) return;
+  if (state.phase !== "ACTIVE" || uiLocked || cancelling) return;
+  if (syncFailed) live.ALL_KINDS.forEach(k => dirty.add(k));
   kinds.forEach(k => dirty.add(k));
   pump();
 }
@@ -146,8 +152,14 @@ async function pump() {
     while (dirty.size) {
       const kinds = new Set(dirty);
       dirty.clear();
-      try { await live.sync(S, kinds); }
-      catch (e) { dirty.clear(); await fail(e); }
+      const settings = JSON.parse(JSON.stringify(S));
+      try { await live.sync(settings, kinds); syncFailed = false; }
+      catch (e) {
+        state.maskStale = true;
+        syncFailed = true;
+        dirty.clear();
+        await fail(e);
+      }
     }
   } finally {
     pumping = false;
@@ -213,10 +225,27 @@ function syncUI() {
 }
 
 // ---------- campos numéricos: flechas ±1 (Mayús ±10), Intro o salir para confirmar ----------
+const pendingNumbers = new Map();
+function flushNumbers() {
+  for (const commit of [...pendingNumbers.values()]) commit();
+}
+function cancelNumbers() {
+  for (const commit of pendingNumbers.values()) commit.cancel();
+  pendingNumbers.clear();
+}
 function bindNumber(el, apply, { step = 1, decimals = 0, liveTyping = false } = {}) {
-  const commit = () => apply(num(el, NaN));
+  const commit = () => {
+    delayed.cancel();
+    pendingNumbers.delete(el);
+    apply(num(el, NaN));
+  };
+  const delayed = debounce(commit, 200);
+  commit.cancel = delayed.cancel;
   el.addEventListener("change", commit);
-  if (liveTyping) el.addEventListener("input", debounce(commit, 200));
+  if (liveTyping) el.addEventListener("input", () => {
+    pendingNumbers.set(el, commit);
+    delayed();
+  });
   el.addEventListener("keydown", e => {
     if (e.key === "Enter") { commit(); return; }
     if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
@@ -279,6 +308,7 @@ async function askPresetName() {
 
 // ---------- Preparar / Aplicar / Cancelar ----------
 async function onRun() {
+  flushNumbers();
   const doc = currentDoc();
   if (!doc) return message("Abre un documento primero.", "warn");
   const { widthPx, heightPx } = targetSize();
@@ -288,7 +318,8 @@ async function onRun() {
   message("");
   setDisabled($("btnRun"), true);
   try {
-    const ok = await pipeline.runPrep({ ...S, widthPx, heightPx });
+    syncFailed = false;
+    const ok = await pipeline.runPrep({ ...JSON.parse(JSON.stringify(S)), widthPx, heightPx });
     if (ok) {
       state.previewMode = "shirt";
       message("Listo. Los cambios se aplican en vivo.", "ok", 3000);
@@ -304,26 +335,51 @@ async function onRun() {
 }
 
 async function onApply() {
+  if (applying || cancelling || uiLocked || state.phase !== "ACTIVE") return;
+  applying = true;
   message("");
   setDisabled($("btnApply"), true);
+  setDisabled($("btnCancel"), true);
+  setClass($("step2"), "locked", true);
   try {
+    flushNumbers();
     flushShadow();
-    while (pumping) await new Promise(r => setTimeout(r, 50));   // terminar ajustes pendientes
-    await pipeline.applyPrep(S);
+    if (syncFailed) touch(...live.ALL_KINDS);
+    while (pumping) await new Promise(r => setTimeout(r, 50));
+    if (syncFailed || uiLocked || state.phase !== "ACTIVE") {
+      throw new Error("No se aplicó: hay ajustes pendientes o fallidos. Reintenta o cancela.");
+    }
+    await pipeline.applyPrep(JSON.parse(JSON.stringify(S)));
     resetToIdle();
     message("Listo: se creó el documento «- Prepped».", "ok", 4000);
   } catch (e) {
     await fail(e);
   } finally {
-    setDisabled($("btnApply"), false);
+    applying = false;
+    setClass($("step2"), "locked", uiLocked);
+    setDisabled($("btnApply"), uiLocked);
+    setDisabled($("btnCancel"), false);
   }
 }
 
 async function onCancel() {
+  if (applying || cancelling) return;
+  cancelling = true;
+  cancelNumbers();
   cancelShadow();
   dirty.clear();
-  try { await pipeline.cancelPrep(); } catch (e) { console.log(e); }
-  resetToIdle();
+  setDisabled($("btnApply"), true);
+  setDisabled($("btnCancel"), true);
+  try {
+    while (pumping) await new Promise(r => setTimeout(r, 50));
+    if (state.phase === "ACTIVE") await pipeline.cancelPrep();
+  } catch (e) { console.log(e); }
+  finally {
+    resetToIdle();
+    cancelling = false;
+    setDisabled($("btnApply"), false);
+    setDisabled($("btnCancel"), false);
+  }
 }
 
 // ---------- cableado ----------
@@ -423,7 +479,7 @@ function bindUI() {
     setSeg("segCleanup", "value", S.cleanup);
   }));
   $("chkDefringe").addEventListener("change", () => { S.defringe = $("chkDefringe").checked; });
-  $("chkNativeFinal").addEventListener("change", () => { S.nativeFinal = $("chkNativeFinal").checked; });
+  $("chkNativeFinal").addEventListener("change", () => { S.nativeFinal = $("chkNativeFinal").checked; touch("mask"); });
 
   // Presets
   $("btnPresetSave").addEventListener("click", async () => {
@@ -469,7 +525,7 @@ async function main() {
   await step("tamaño", () => updateCurrentPrintSize(true));
   await step("eventos", () => events.init({
     onIdleChange: () => updateCurrentPrintSize(),
-    onWorkClosed: () => { cancelShadow(); message("El documento de trabajo se cerró.", "warn"); resetToIdle(); },
+    onWorkClosed: () => { cancelNumbers(); cancelShadow(); message("El documento de trabajo se cerró.", "warn"); resetToIdle(); },
     onLock: lock,
     onUnlock: unlock
   }));

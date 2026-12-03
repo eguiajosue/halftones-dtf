@@ -7,7 +7,7 @@ const {
 const L_ = require("./layers");
 const { refreshMask } = require("./mask");
 const { setPreviewMode } = require("./preview");
-const { nativeScreenMask } = require("./screen");
+const { validateState } = require("./live");
 
 const CANCELLED = "CANCELLED";
 
@@ -21,7 +21,7 @@ function getWorkDoc() {
   return d;
 }
 
-// Orígenes de 16/32 bits duplican la memoria y ralentizan filtros; la máscara final es binaria, así que
+// Orígenes de 16/32 bits aumentan la memoria y ralentizan filtros; para DTF
 // el documento de trabajo va a 8 bits/canal. Si falla, se sigue como estaba (no es crítico).
 async function ensure8Bit(work) {
   const bits = String(work.bitsPerChannel || "");
@@ -173,19 +173,14 @@ async function cancelPrep() {
 // ---- Aplicar -----------------------------------------------------------------
 async function applyPrep(s) {
   await modal("Open-DTF: Aplicar", async (ctx) => {
+    validateState();
     const work = getWorkDoc();
     app.activeDocument = work;
     const L = state.layers;
     ctx.reportProgress({ value: 0.1, commandName: "Calculando máscara" });
 
-    // 1) Máscara final: motor nativo de Mapa de bits (opcional) o motivo + Hard Mix
-    // Si el ajuste en vivo la dejó al día (vista Prenda/Alfa, máscara activa) no se recalcula.
-    const maskReady = !state.maskStale && (state.previewMode === "shirt" || state.previewMode === "alpha");
-    if (!maskReady) await refreshMask(s);
-    if (s.nativeFinal && s.halftone && s.knockout) {
-      try { await nativeScreenMask(s); }
-      catch (e) { console.log("Trama nativa no disponible, se usa el motivo:", e); await refreshMask(s); }
-    }
+    // Una sola fuente de verdad, independiente de la vista. Sin fallback silencioso.
+    if (state.maskStale) await refreshMask(s);
     checkCancel(ctx);
     ctx.reportProgress({ value: 0.4, commandName: "Limpieza" });
 
@@ -200,8 +195,11 @@ async function applyPrep(s) {
       cleanup.push({ _obj: "minimum", radius: px(1),
                      preserveShape: { _enum: "preserveShape", _value: "roundness" } });             // 🔍
     }
+    // Original desactiva la máscara; reactivarla antes del acabado.
+    state.maskStale = true;
     await bp([
       { _obj: "select", _target: [layerById(L.art)], makeVisible: false },
+      { _obj: "set", _target: [layerById(L.art)], to: { _obj: "layer", userMaskEnabled: true } },
       { _obj: "select", _target: [channel("mask")], makeVisible: false },
       ...cleanup
     ]);

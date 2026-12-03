@@ -52,6 +52,9 @@ function sync(s, kinds) {
   return modal("Open-DTF: Ajuste en vivo", async () => {
     validateState();
     const L = state.layers;
+    const changedMask = MASK_KINDS.some(k => kinds.has(k));
+    // Invalidar antes de tocar Photoshop, incluso si falla un batch parcial.
+    if (changedMask) state.maskStale = true;
     if (kinds.has("shirt")) await L_.setSolid(L.shirt, s.shirt);
     if (kinds.has("ko")) await L_.setSolids([[L.ko, s.knockoutColor], [L.mapBg, s.knockoutColor]]);
     if (kinds.has("levels")) await L_.setLevels(L.levels, s);
@@ -59,19 +62,12 @@ function sync(s, kinds) {
     if (kinds.has("htType")) await replaceHalftone(s);
     else if (kinds.has("ht")) await L_.setHalftoneParams(L.halftone, s.lpi, s.angle);
 
-    // La máscara de ART solo se ve en las vistas Prenda/Alfa. En Máscara (MAP GROUP ya es la composición viva)
-    // y Original se salta el recálculo y se marca como pendiente. "mask" y "htType" cambian visibilidades:
-    // esos siempre recalculan.
-    const usesMask = state.previewMode === "shirt" || state.previewMode === "alpha";
-    const mustRefresh = kinds.has("mask") || kinds.has("htType");
-    let refreshed = false;
-    if (MASK_KINDS.some(k => kinds.has(k))) {
-      if (usesMask || mustRefresh) { await refreshMask(s); state.maskStale = false; refreshed = true; }   // restaura también la vista
-      else state.maskStale = true;
-    }
-    if (!refreshed && kinds.has("preview")) {
-      if (state.maskStale && usesMask) { await refreshMask(s); state.maskStale = false; }
-      else await setPreviewMode(state.previewMode);
+    // Máscara muestra el canal real de ART. Solo Original puede diferir el cálculo.
+    const usesMask = state.previewMode !== "original";
+    if (state.maskStale && usesMask && (changedMask || kinds.has("preview"))) {
+      await refreshMask(s);
+    } else if (kinds.has("preview") || (changedMask && !usesMask)) {
+      await setPreviewMode(state.previewMode);
     }
   }, { history: true });
 }

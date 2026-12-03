@@ -32,3 +32,13 @@ El plugin se escribió sin poder ejecutarlo en Photoshop. Antes de distribuirlo,
 - [ ] Los 4 motivos se definen al pulsar Preparar (`pipeline.js`), una vez por sesión; revisar que no queden duplicados en el panel Motivos.
 - [ ] `Document.mergeVisibleLayers()` antes de redimensionar, solo al reducir. Comprobar transparencia y que el resultado coincide con el flujo anterior; al ampliar no se aplana (texto/vectores nítidos).
 - [ ] Aplicar: `work.duplicate(name)` tras borrar SHIRT COLOR y MAP GROUP en lugar de `documents.add` + `layer.duplicate`. Revisar perfil ICC, transparencia, resolución y nombre «- Prepped»; si el resultado no tiene 1 capa, cae al camino clásico.
+
+## Integración precisión + rendimiento (#10 / #11)
+
+- [ ] Prenda, Alfa y Máscara usan la misma máscara de ART. Original puede diferir el cálculo. Al volver a otra vista se calcula una sola vez si quedó pendiente.
+- [ ] Aplicar con caché vigente: cero llamadas adicionales a nativeScreenMask. Con caché pendiente: una llamada. Aplicar desde Original habilita la máscara antes del acabado.
+- [ ] Motor nativo por defecto, limpieza ninguna. Los presets antiguos conservan valores explícitos. Si el motor nativo falla, no se genera salida por motivos sin autorización: seleccionar manualmente el motor alternativo.
+- [ ] Bitmap temporal a 1–4×, presupuesto 64 MP para seleccionar factor; documentos mayores a 64 MP van a 1×. Confirmar memoria y tiempos reales.
+- [ ] Validar especialmente applyImageEvent (canal gris/documento temporal), máscara revealAll, selección RGB/Mask, resizeImage bicúbico y restauración al fallar. El camino nativo ya no calcula primero la composición por motivos.
+- [ ] Probar sombras y escritura de LPI/ángulo seguida inmediatamente de Aplicar, cambios rápidos, cancelación, cambio de documento y Undo manual con capas existentes. Verificar coincidencia de alfa sin limpieza ni de-fringe.
+- [ ] Ejecutar npm run check (incluye tools/test_integration.js) y npm run build. Los tests simulados verifican flujo y descriptores enviados, no aceptación por el host ni calidad visual.

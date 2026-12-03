@@ -105,6 +105,8 @@ function unlock() {
 }
 
 function resetToIdle() {
+  dirty.clear();
+  syncFailed = false;
   resetState();
   unlock();
   showStep();
@@ -152,9 +154,13 @@ function targetSize() {
 // Cada control marca qué cambió; un único bucle aplica el último estado sin perder tipos de cambio.
 const dirty = new Set();
 let pumping = false;
+let syncFailed = false;
+let applying = false;
+let cancelling = false;
 
 function touch(...kinds) {
-  if (state.phase !== "ACTIVE" || uiLocked) return;
+  if (state.phase !== "ACTIVE" || uiLocked || cancelling) return;
+  if (syncFailed) live.ALL_KINDS.forEach(k => dirty.add(k));
   kinds.forEach(k => dirty.add(k));
   pump();
 }
@@ -167,8 +173,14 @@ async function pump() {
     while (dirty.size) {
       const kinds = new Set(dirty);
       dirty.clear();
-      try { await live.sync(S, kinds); }
-      catch (e) { dirty.clear(); await fail(e); }
+      const settings = JSON.parse(JSON.stringify(S));
+      try { await live.sync(settings, kinds); syncFailed = false; }
+      catch (e) {
+        state.maskStale = true;
+        syncFailed = true;
+        dirty.clear();
+        await fail(e);
+      }
     }
   } finally {
     pumping = false;
@@ -234,10 +246,27 @@ function syncUI() {
 }
 
 // ---------- campos numéricos: flechas ±1 (Mayús ±10), Intro o salir para confirmar ----------
+const pendingNumbers = new Map();
+function flushNumbers() {
+  for (const commit of [...pendingNumbers.values()]) commit();
+}
+function cancelNumbers() {
+  for (const commit of pendingNumbers.values()) commit.cancel();
+  pendingNumbers.clear();
+}
 function bindNumber(el, apply, { step = 1, decimals = 0, liveTyping = false } = {}) {
-  const commit = () => apply(num(el, NaN));
+  const commit = () => {
+    delayed.cancel();
+    pendingNumbers.delete(el);
+    apply(num(el, NaN));
+  };
+  const delayed = debounce(commit, 200);
+  commit.cancel = delayed.cancel;
   el.addEventListener("change", commit);
-  if (liveTyping) el.addEventListener("input", debounce(commit, 200));
+  if (liveTyping) el.addEventListener("input", () => {
+    pendingNumbers.set(el, commit);
+    delayed();
+  });
   el.addEventListener("keydown", e => {
     if (e.key === "Enter") { commit(); return; }
     if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
@@ -300,6 +329,7 @@ async function askPresetName() {
 
 // ---------- Preparar / Aplicar / Cancelar ----------
 async function onRun() {
+  flushNumbers();
   const doc = currentDoc();
   if (!doc) return message("Abre un documento primero.", "warn");
   const { widthPx, heightPx } = targetSize();
@@ -309,7 +339,8 @@ async function onRun() {
   message("");
   setDisabled($("btnRun"), true);
   try {
-    const ok = await pipeline.runPrep({ ...S, widthPx, heightPx });
+    syncFailed = false;
+    const ok = await pipeline.runPrep({ ...JSON.parse(JSON.stringify(S)), widthPx, heightPx });
     if (ok) {
       state.previewMode = "shirt";
       message("Listo. Los cambios se aplican en vivo.", "ok", 3000);
@@ -325,26 +356,51 @@ async function onRun() {
 }
 
 async function onApply() {
+  if (applying || cancelling || uiLocked || state.phase !== "ACTIVE") return;
+  applying = true;
   message("");
   setDisabled($("btnApply"), true);
+  setDisabled($("btnCancel"), true);
+  setClass($("step2"), "locked", true);
   try {
+    flushNumbers();
     flushShadow();
-    while (pumping) await new Promise(r => setTimeout(r, 50));   // terminar ajustes pendientes
-    await pipeline.applyPrep(S);
+    if (syncFailed) touch(...live.ALL_KINDS);
+    while (pumping) await new Promise(r => setTimeout(r, 50));
+    if (syncFailed || uiLocked || state.phase !== "ACTIVE") {
+      throw new Error("No se aplicó: hay ajustes pendientes o fallidos. Reintenta o cancela.");
+    }
+    await pipeline.applyPrep(JSON.parse(JSON.stringify(S)));
     resetToIdle();
     message("Listo: se creó el documento «- Prepped».", "ok", 4000);
   } catch (e) {
     await fail(e);
   } finally {
-    setDisabled($("btnApply"), false);
+    applying = false;
+    setClass($("step2"), "locked", uiLocked);
+    setDisabled($("btnApply"), uiLocked);
+    setDisabled($("btnCancel"), false);
   }
 }
 
 async function onCancel() {
+  if (applying || cancelling) return;
+  cancelling = true;
+  cancelNumbers();
   cancelShadow();
   dirty.clear();
-  try { await pipeline.cancelPrep(); } catch (e) { console.log(e); }
-  resetToIdle();
+  setDisabled($("btnApply"), true);
+  setDisabled($("btnCancel"), true);
+  try {
+    while (pumping) await new Promise(r => setTimeout(r, 50));
+    if (state.phase === "ACTIVE") await pipeline.cancelPrep();
+  } catch (e) { console.log(e); }
+  finally {
+    resetToIdle();
+    cancelling = false;
+    setDisabled($("btnApply"), false);
+    setDisabled($("btnCancel"), false);
+  }
 }
 
 // ---------- cableado ----------
@@ -444,7 +500,7 @@ function bindUI() {
     setSeg("segCleanup", "value", S.cleanup);
   }));
   $("chkDefringe").addEventListener("change", () => { S.defringe = $("chkDefringe").checked; });
-  $("chkNativeFinal").addEventListener("change", () => { S.nativeFinal = $("chkNativeFinal").checked; });
+  $("chkNativeFinal").addEventListener("change", () => { S.nativeFinal = $("chkNativeFinal").checked; touch("mask"); });
 
   // Presets
   $("btnPresetSave").addEventListener("click", async () => {
@@ -490,7 +546,7 @@ async function main() {
   await step("tamaño", () => updateCurrentPrintSize(true));
   await step("eventos", () => events.init({
     onIdleChange: () => updateCurrentPrintSize(),
-    onWorkClosed: () => { cancelShadow(); message("El documento de trabajo se cerró.", "warn"); resetToIdle(); },
+    onWorkClosed: () => { cancelNumbers(); cancelShadow(); message("El documento de trabajo se cerró.", "warn"); resetToIdle(); },
     onLock: lock,
     onUnlock: unlock
   }));
@@ -896,6 +952,9 @@ function sync(s, kinds) {
   return modal("Open-DTF: Ajuste en vivo", async () => {
     validateState();
     const L = state.layers;
+    const changedMask = MASK_KINDS.some(k => kinds.has(k));
+    // Invalidar antes de tocar Photoshop, incluso si falla un batch parcial.
+    if (changedMask) state.maskStale = true;
     if (kinds.has("shirt")) await L_.setSolid(L.shirt, s.shirt);
     if (kinds.has("ko")) await L_.setSolids([[L.ko, s.knockoutColor], [L.mapBg, s.knockoutColor]]);
     if (kinds.has("levels")) await L_.setLevels(L.levels, s);
@@ -903,19 +962,12 @@ function sync(s, kinds) {
     if (kinds.has("htType")) await replaceHalftone(s);
     else if (kinds.has("ht")) await L_.setHalftoneParams(L.halftone, s.lpi, s.angle);
 
-    // La máscara de ART solo se ve en las vistas Prenda/Alfa. En Máscara (MAP GROUP ya es la composición viva)
-    // y Original se salta el recálculo y se marca como pendiente. "mask" y "htType" cambian visibilidades:
-    // esos siempre recalculan.
-    const usesMask = state.previewMode === "shirt" || state.previewMode === "alpha";
-    const mustRefresh = kinds.has("mask") || kinds.has("htType");
-    let refreshed = false;
-    if (MASK_KINDS.some(k => kinds.has(k))) {
-      if (usesMask || mustRefresh) { await refreshMask(s); state.maskStale = false; refreshed = true; }   // restaura también la vista
-      else state.maskStale = true;
-    }
-    if (!refreshed && kinds.has("preview")) {
-      if (state.maskStale && usesMask) { await refreshMask(s); state.maskStale = false; }
-      else await setPreviewMode(state.previewMode);
+    // Máscara muestra el canal real de ART. Solo Original puede diferir el cálculo.
+    const usesMask = state.previewMode !== "original";
+    if (state.maskStale && usesMask && (changedMask || kinds.has("preview"))) {
+      await refreshMask(s);
+    } else if (kinds.has("preview") || (changedMask && !usesMask)) {
+      await setPreviewMode(state.previewMode);
     }
   }, { history: true });
 }
@@ -930,6 +982,7 @@ defs["src/ps/mask.js"] = function (module, exports, require) {
 const { state } = require("../state");
 const { bp, layerById, channel } = require("./bp");
 const { previewDescs, vis } = require("./preview");
+const { nativeScreenMask } = require("./screen");
 
 const SELECTION = { _ref: "channel", _property: "selection" };
 const selectArt = () => ({ _obj: "select", _target: [layerById(state.layers.art)], makeVisible: false });
@@ -943,13 +996,23 @@ async function deleteMask() {
 }
 
 async function refreshMask(s = state.settings) {
+  state.maskStale = true;
   const L = state.layers;
   const parts = [vis(L.ko, s.knockout), vis(L.desat, s.knockout),
                  vis(L.halftone, s.halftone), vis(L.threshold, !s.halftone)];
 
-  if (s.knockout) {
+  if (s.knockout && s.halftone && s.nativeFinal) {
+    // No renderizar primero el motivo: calcular directamente el mapa tonal nativo.
+    await bp(parts);
+    await nativeScreenMask(s, async () => {
+      await deleteMask();
+      await bp([selectArt(),
+        { _obj: "set", _target: [SELECTION], to: { _enum: "ordinal", _value: "none" } },
+        makeMask("revealAll")]);
+    });
+  } else if (s.knockout) {
     // Solo MAP GROUP visible -> luminosidad compuesta como selección
-    await bp([...parts, vis(L.art, false), vis(L.shirt, false), vis(L.mapGroup, true),
+    await bp([{ _obj: "select", _target: [channel("RGB")], makeVisible: false }, ...parts, vis(L.art, false), vis(L.shirt, false), vis(L.mapGroup, true),
               { _obj: "set", _target: [SELECTION], to: channel("RGB") },
               vis(L.mapGroup, false)]);
     await deleteMask();
@@ -965,6 +1028,7 @@ async function refreshMask(s = state.settings) {
               { _obj: "select", _target: [channel("RGB")], makeVisible: false },
               ...previewDescs(state.previewMode)]);
   }
+  state.maskStale = false;
 }
 
 module.exports = { refreshMask };
@@ -980,7 +1044,7 @@ const {
 const L_ = require("./layers");
 const { refreshMask } = require("./mask");
 const { setPreviewMode } = require("./preview");
-const { nativeScreenMask } = require("./screen");
+const { validateState } = require("./live");
 
 const CANCELLED = "CANCELLED";
 
@@ -994,7 +1058,7 @@ function getWorkDoc() {
   return d;
 }
 
-// Orígenes de 16/32 bits duplican la memoria y ralentizan filtros; la máscara final es binaria, así que
+// Orígenes de 16/32 bits aumentan la memoria y ralentizan filtros; para DTF
 // el documento de trabajo va a 8 bits/canal. Si falla, se sigue como estaba (no es crítico).
 async function ensure8Bit(work) {
   const bits = String(work.bitsPerChannel || "");
@@ -1146,19 +1210,14 @@ async function cancelPrep() {
 // ---- Aplicar -----------------------------------------------------------------
 async function applyPrep(s) {
   await modal("Open-DTF: Aplicar", async (ctx) => {
+    validateState();
     const work = getWorkDoc();
     app.activeDocument = work;
     const L = state.layers;
     ctx.reportProgress({ value: 0.1, commandName: "Calculando máscara" });
 
-    // 1) Máscara final: motor nativo de Mapa de bits (opcional) o motivo + Hard Mix
-    // Si el ajuste en vivo la dejó al día (vista Prenda/Alfa, máscara activa) no se recalcula.
-    const maskReady = !state.maskStale && (state.previewMode === "shirt" || state.previewMode === "alpha");
-    if (!maskReady) await refreshMask(s);
-    if (s.nativeFinal && s.halftone && s.knockout) {
-      try { await nativeScreenMask(s); }
-      catch (e) { console.log("Trama nativa no disponible, se usa el motivo:", e); await refreshMask(s); }
-    }
+    // Una sola fuente de verdad, independiente de la vista. Sin fallback silencioso.
+    if (state.maskStale) await refreshMask(s);
     checkCancel(ctx);
     ctx.reportProgress({ value: 0.4, commandName: "Limpieza" });
 
@@ -1173,8 +1232,11 @@ async function applyPrep(s) {
       cleanup.push({ _obj: "minimum", radius: px(1),
                      preserveShape: { _enum: "preserveShape", _value: "roundness" } });             // 🔍
     }
+    // Original desactiva la máscara; reactivarla antes del acabado.
+    state.maskStale = true;
     await bp([
       { _obj: "select", _target: [layerById(L.art)], makeVisible: false },
+      { _obj: "set", _target: [layerById(L.art)], to: { _obj: "layer", userMaskEnabled: true } },
       { _obj: "select", _target: [channel("mask")], makeVisible: false },
       ...cleanup
     ]);
@@ -1221,7 +1283,7 @@ module.exports = { runPrep, applyPrep, cancelPrep, getWorkDoc };
 };
 defs["src/ps/preview.js"] = function (module, exports, require) {
 const { state } = require("../state");
-const { bp, layerById } = require("./bp");
+const { bp, layerById, channel } = require("./bp");
 
 const vis = (id, on) => ({ _obj: on ? "show" : "hide", null: [layerById(id)] });
 const maskOn = (id, on) => ({ _obj: "set", _target: [layerById(id)], to: { _obj: "layer", userMaskEnabled: on } });
@@ -1229,10 +1291,21 @@ const maskOn = (id, on) => ({ _obj: "set", _target: [layerById(id)], to: { _obj:
 // Descriptores de cada vista (Original / Prenda / Alfa / Máscara), para enviarlos en un solo batchPlay
 function previewDescs(mode) {
   const L = state.layers;
+  if (mode !== "mask") return [
+    { _obj: "select", _target: [channel("RGB")], makeVisible: false },
+    ...imagePreviewDescs(mode)
+  ];
+  return imagePreviewDescs(mode);
+}
+
+function imagePreviewDescs(mode) {
+  const L = state.layers;
   switch (mode) {
     case "original": return [vis(L.mapGroup, false), vis(L.art, true), maskOn(L.art, false), vis(L.shirt, false)];
     case "alpha":    return [vis(L.mapGroup, false), vis(L.art, true), maskOn(L.art, true), vis(L.shirt, false)];
-    case "mask":     return [vis(L.art, false), vis(L.shirt, false), vis(L.mapGroup, true)];
+    case "mask": return [vis(L.mapGroup, false), vis(L.art, true), maskOn(L.art, true), vis(L.shirt, false),
+      { _obj: "select", _target: [layerById(L.art)], makeVisible: false },
+      { _obj: "select", _target: [channel("mask")], makeVisible: true }];
     default:         return [vis(L.mapGroup, false), vis(L.art, true), maskOn(L.art, true), vis(L.shirt, true)];
   }
 }
@@ -1246,57 +1319,88 @@ const restorePreviewVisibility = () => setPreviewMode(state.previewMode);
 
 module.exports = { setPreviewMode, restorePreviewVisibility, previewDescs, vis };
 
+
 };
 defs["src/ps/screen.js"] = function (module, exports, require) {
-// Método 2 (opcional): trama final con el motor nativo Imagen > Modo > Mapa de bits > Trama de semitonos.
-// Solo se usa en Aplicar. Toda la imagen se procesa dentro de Photoshop.
-const { app } = require("photoshop");
+// Trama nativa compartida por la vista previa y Aplicar.
+const { app, constants } = require("photoshop");
 const { state } = require("../state");
-const { bp, layerById, selectLayer, channel, setVisible, docById } = require("./bp");
+const { dimPx } = require("../util");
+const { bp, layerById, selectLayer, channel, docById } = require("./bp");
+
+const { previewDescs, vis } = require("./preview");
 
 const SHAPES = { ROUND: "round", LINE: "line", DIAMOND: "diamond", ELLIPSE: "ellipse" };
 
-async function nativeScreenMask({ lpi, angle, htType }) {
+function supersamplingFactor(width, height) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    throw new Error("Dimensiones de trama inválidas");
+  }
+  return Math.max(1, Math.min(4, Math.floor(Math.sqrt(64000000 / (width * height)))));
+}
+
+async function nativeScreenMask({ lpi, angle, htType }, prepareMask) {
   const work = app.activeDocument;
   const L = state.layers;
 
-  // 1) Composición de MAP GROUP sin la capa de motivo, a un documento temporal
-  await setVisible(L.halftone, false);
-  await bp([{ _obj: "hide", null: [layerById(L.art), layerById(L.shirt)] },
-            { _obj: "show", null: [layerById(L.mapGroup)] }]);
-  await bp({ _obj: "duplicate", _target: [{ _ref: "document", _enum: "ordinal", _value: "targetEnum" }],
-             name: "__ht_tmp", merged: true });                                                    // 🔍
-  const tmp = app.activeDocument;
-
-  // 2) Escala de grises -> Mapa de bits (trama de semitonos) -> Escala de grises
-  await bp([
-    { _obj: "convertMode", to: { _class: "grayscaleMode" } },
-    { _obj: "convertMode", to: { _obj: "bitmapMode",
-        resolution: { _unit: "densityUnit", _value: tmp.resolution },
-        method:     { _enum: "method", _value: "halftoneScreen" },
-        frequency:  { _unit: "densityUnit", _value: lpi },
-        angle:      { _unit: "angleUnit",   _value: angle },
-        shape:      { _enum: "shape", _value: SHAPES[htType] || "round" } } },                    // 🔍
-    { _obj: "convertMode", to: { _class: "grayscaleMode" }, ratio: 1 }                            // 🔍
-  ]);
-
-  // 3) Aplicar imagen desde el documento temporal a la máscara de ART (sin portapapeles)
-  app.activeDocument = work;
-  await selectLayer(L.art);
-  await bp([
-    { _obj: "select", _target: [channel("mask")], makeVisible: false },
-    { _obj: "applyImageEvent", with: { _obj: "calculation",
-        to: [channel("gray"), { _ref: "layer", _name: "Background" }, docById(tmp.id)],
-        calculation: { _enum: "calculationType", _value: "normal" } } }                           // 🔍
-  ]);
-  await tmp.closeWithoutSaving();
-  app.activeDocument = work;
-  await bp({ _obj: "select", _target: [channel("RGB")], makeVisible: false });
-  await bp({ _obj: "hide", null: [layerById(L.mapGroup)] });
-  await setVisible(L.halftone, true);
+  let tmp = null;
+  let failure = null;
+  const width = dimPx(work.width);
+  const height = dimPx(work.height);
+  const factor = supersamplingFactor(width, height);
+  try {
+    await bp([{ _obj: "select", _target: [channel("RGB")], makeVisible: false },
+      vis(L.halftone, false), vis(L.threshold, false),
+      vis(L.art, false), vis(L.shirt, false), vis(L.mapGroup, true)]);
+    await bp({ _obj: "duplicate", _target: [{ _ref: "document", _enum: "ordinal", _value: "targetEnum" }],
+      name: "__ht_tmp", merged: true });
+    const duplicate = app.activeDocument;
+    if (!duplicate || duplicate.id === work.id) throw new Error("No se creó el documento temporal de trama");
+    tmp = duplicate;
+    await bp([
+      { _obj: "convertMode", to: { _class: "grayscaleMode" } },
+      { _obj: "convertMode", to: { _obj: "bitmapMode",
+        resolution: { _unit: "densityUnit", _value: work.resolution * factor },
+        method: { _enum: "method", _value: "halftoneScreen" },
+        frequency: { _unit: "densityUnit", _value: lpi },
+        angle: { _unit: "angleUnit", _value: angle },
+        shape: { _enum: "shape", _value: SHAPES[htType] || "round" } } },
+      { _obj: "convertMode", to: { _class: "grayscaleMode" }, ratio: 1 }
+    ]);
+    if (factor > 1) {
+      await tmp.resizeImage(width, height, work.resolution, constants.ResampleMethod.BICUBIC);
+    }
+    app.activeDocument = work;
+    // No sustituir la máscara anterior hasta que el bitmap esté listo.
+    await prepareMask();
+    await selectLayer(L.art);
+    await bp([
+      { _obj: "select", _target: [channel("mask")], makeVisible: false },
+      { _obj: "applyImageEvent", with: { _obj: "calculation",
+        to: [channel("gray"), docById(tmp.id)],
+        calculation: { _enum: "calculationType", _value: "normal" } } }
+    ]);
+  } catch (e) {
+    failure = e;
+    throw e;
+  } finally {
+    let cleanupError = null;
+    try {
+      if (tmp) await tmp.closeWithoutSaving();
+    } catch (e) { cleanupError = e; }
+    try {
+      app.activeDocument = work;
+      await bp([vis(L.halftone, true), vis(L.threshold, false),
+        ...previewDescs(state.previewMode)]);
+    } catch (e) { cleanupError = cleanupError || e; }
+    if (cleanupError) {
+      console.log("Restauración de trama nativa:", cleanupError);
+      if (!failure) throw cleanupError;
+    }
+  }
 }
 
-module.exports = { nativeScreenMask };
+module.exports = { nativeScreenMask, supersamplingFactor };
 
 };
 defs["src/state.js"] = function (module, exports, require) {
@@ -1306,7 +1410,7 @@ const DEFAULTS = {
   lpi: 30, angle: 33, htType: "ROUND", halftone: true, knockout: true,
   knockoutColor: { r: 0, g: 0, b: 0 }, shirt: { r: 0, g: 0, b: 0 }, linked: true,
   black: 7, gamma: 2.0, white: 100, outBlack: 0, outWhite: 255, shadow: 0,
-  cleanup: "standard", defringe: false, nativeFinal: false
+  cleanup: "none", defringe: false, nativeFinal: true
 };
 
 const HT_TYPES = ["ROUND", "LINE", "DIAMOND", "ELLIPSE"];
@@ -1321,7 +1425,7 @@ const state = {
   previewMode: "shirt",
   shadowOn: false,
   setPatternOk: null,     // null = sin probar; true/false = si cambiar el motivo "en sitio" funciona (se conserva entre documentos)
-  maskStale: false        // true si la máscara de ART no refleja los ajustes (se saltó el recálculo en vistas que no la usan)
+  maskStale: true         // Solo se limpia tras generar la máscara completa
 };
 
 function resetState() {
@@ -1331,7 +1435,7 @@ function resetState() {
   state.layers = {};
   state.previewMode = "shirt";
   state.shadowOn = false;
-  state.maskStale = false;
+  state.maskStale = true;
 }
 
 module.exports = { TILE_PX, DEFAULTS, HT_TYPES, CLEANUPS, state, resetState };
