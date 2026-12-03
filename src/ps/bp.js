@@ -1,4 +1,5 @@
 const { action, core, app } = require("photoshop");
+const { state } = require("../state");
 
 const px  = v => ({ _unit: "pixelsUnit",  _value: v });
 const pct = v => ({ _unit: "percentUnit", _value: v });
@@ -30,14 +31,17 @@ async function bp(descs) {
 // Wrapper modal. history:true suspende el historial del documento activo (una sola entrada).
 async function modal(name, fn, { history = false } = {}) {
   return core.executeAsModal(async (ctx) => {
+    state.hostBusy++;
     let hid = null;
-    if (history && app.activeDocument) {
-      hid = await ctx.hostControl.suspendHistory({ documentID: app.activeDocument.id, name });
-    }
     try {
+      if (history && app.activeDocument) {
+        hid = await ctx.hostControl.suspendHistory({ documentID: app.activeDocument.id, name });
+      }
       return await fn(ctx);
     } finally {
-      if (hid !== null) await ctx.hostControl.resumeHistory(hid);
+      try {
+        if (hid !== null) await ctx.hostControl.resumeHistory(hid);
+      } finally { state.hostBusy--; }
     }
   }, { commandName: name, interactive: false });
 }

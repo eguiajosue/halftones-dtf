@@ -9,7 +9,8 @@ function init(handlers) {
   // Cada ajuste en vivo dispara select/historyStateChanged varias veces: se agrupan en una sola comprobación.
   const check = debounce((event) => {
     try {
-      if (state.phase === "RUNNING") return;
+      // La trama nativa activa un temporal dentro del modal. No bloquear la UI por ello.
+      if (state.phase === "RUNNING" || state.hostBusy) return;
       if (state.phase === "ACTIVE") {
         const stillOpen = app.documents.some(d => d.id === state.workDocId);
         if (!stillOpen) return handlers.onWorkClosed();
